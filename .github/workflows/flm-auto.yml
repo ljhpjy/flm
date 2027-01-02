@@ -1,0 +1,161 @@
+name: FLM Auto Renew
+run-name: "FLM ${{ github.event_name }} #${{ github.run_number }}"
+
+# ============================================================
+# 调度模型（不用 GitHub 的 schedule —— 它到点会排队，不准时）
+# ------------------------------------------------------------
+#   手动 workflow_dispatch → 立即执行 → push → 触发下一轮(push)
+#   下一轮(push 触发)      → sleep 55 分钟 → 执行 → push → 触发下一轮
+#   如此循环 …
+#
+# ★ push 必须用 PAT（secrets.PAT_TOKEN）—— GITHUB_TOKEN 的 push 不会触发新 run
+# ★ 没变化也要 --allow-empty commit + push，否则链条会断
+# ★ 仓库里只上传 sub.txt；expire_at.txt 只留 runner 本地，commit 信息用它的内容
+# ============================================================
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write        # 清理旧 workflow runs 需要
+
+concurrency:
+  # 按事件名分 group：手动(workflow_dispatch) 与 push 链互不取消
+  # → 手动 run 不会被下一轮 push 触发 cancel 掉（之前显示 Canceled 就是这个）
+  # → push 链自己还是一个 group：新 push run 会取消上一条 sleep 的 push run
+  group: flm-auto-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75          # 55 分钟 sleep + 执行
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN }}   # ★ 用 PAT，push 才会触发下一轮
+          persist-credentials: true
+
+      - name: 判断触发来源
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "delay=false" >> "$GITHUB_OUTPUT"
+            echo "🖐 手动触发 → 立即执行"
+          else
+            echo "delay=true" >> "$GITHUB_OUTPUT"
+            echo "🔁 push 触发 → 先等 55 分钟再执行"
+          fi
+
+      - name: 等待 55 分钟
+        if: steps.gate.outputs.delay == 'true'
+        run: |
+          echo "等待开始: $(date '+%F %T %Z')"
+          sleep 3300
+          echo "等待结束: $(date '+%F %T %Z')"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Fetch core from private gist
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_RAW_URL: ${{ secrets.GIST_RAW_URL }}
+        run: |
+          set -e
+          URL="$GIST_RAW_URL"
+          # ★ 如果 raw URL 是「固定版本」链接（.../raw/<40位sha>/flm_core.py）→ 永远拿到旧版
+          #   去掉那个 sha → 永远取 latest
+          URL=$(echo "$URL" | sed -E 's#(/raw)/[0-9a-f]{40}#\1#')
+          curl -sfL -H "Authorization: token $GIST_TOKEN" "$URL" -o flm_core.py
+          echo "脚本行数: $(wc -l < flm_core.py)"
+          if grep -q 'EXP_FMT' flm_core.py; then
+            echo "flm_core.py = 新版 ✓ (含 EXP_FMT)"
+          else
+            echo "⚠ flm_core.py 不含 EXP_FMT —— 旧版（expire 会写 epoch）！gist 内容或 URL 有问题"
+          fi
+
+      - name: Run
+        continue-on-error: true
+        run: |
+          echo "==== 北京时间: $(date '+%F %T %Z') ===="
+          # ★ 脚本输出不直接进日志（public repo 日志公开）→ 写文件；只看 exit code
+          python3 flm_core.py > flm_run.log 2>&1
+          RC=$?
+          echo "==== exit: $RC ===="
+          if [ "$RC" -ne 0 ]; then
+            echo "---- 失败日志 tail 20 ----"
+            tail -20 flm_run.log
+          fi
+
+      - name: Show state
+        if: always() && !cancelled()
+        run: |
+          echo "==== 文件 ===="
+          ls -la | grep -E 'sub\.txt|expire_at\.txt' || echo "(无相关文件)"
+          [ -f sub.txt ] && echo "sub.txt = $(wc -c < sub.txt) 字节"
+          [ -f expire_at.txt ] && echo "expire_at.txt = $(cat expire_at.txt)"
+
+      - name: clean workflow runs
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          KEEP=1
+          WF=$(basename "${GITHUB_WORKFLOW_REF%%@*}")   # 只清本 workflow 的 runs
+          echo "workflow file: $WF"
+          gh api --paginate "repos/${{ github.repository }}/actions/workflows/${WF}/runs?per_page=100" \
+            --jq '.workflow_runs[] | [.id, .created_at] | @tsv' \
+            | sort -t$'\t' -k2 -r | tail -n +$((KEEP+1)) | cut -f1 \
+            | while read -r id; do
+                [ -n "$id" ] || continue
+                gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" >/dev/null 2>&1 \
+                  && echo "deleted run $id"
+              done
+          echo "cleanup done"
+
+      - name: Commit & push
+        if: always() && !cancelled()
+        run: |
+          set +e
+          git config user.name  "flm-bot"
+          git config user.email "bot@users.noreply.github.com"
+
+          # ★ 只上传 sub.txt
+          [ -f sub.txt ] && git add sub.txt
+
+          # 保险：暂存区里只允许 sub.txt
+          for f in $(git diff --staged --name-only); do
+            case "$f" in
+              sub.txt) ;;
+              *) echo "⚠ 意外文件 $f → 取消暂存"; git reset -q -- "$f" ;;
+            esac
+          done
+          echo "staged: $(git diff --staged --name-only | tr '\n' ' ')"
+
+          # ★ commit message = expire_at.txt 里的时间（北京时间）
+          MSG=$(cat expire_at.txt 2>/dev/null | tr -d '\r\n')
+          [ -z "$MSG" ] && MSG="$(date '+%F %H:%M:%S')"
+          echo "commit message: $MSG"
+          case "$MSG" in
+            [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
+            *) echo "⚠ expire_at.txt 不是 'YYYY-MM-DD HH:MM:SS' 格式: '$MSG' → 检查 gist 的 flm_core.py 是否最新 / 本轮 fl.py 是否失败" ;;
+          esac
+
+          # ★ 无父 root commit + force push → 仓库永远只剩 1 条 commit
+          #   不能加 -p "$ROOT"：actions/checkout 默认 fetch-depth:1（浅克隆），
+          #   git rev-list --max-parents=0 HEAD 拿到的其实是当前 tip → 变 fast-forward，历史只增不减
+          TREE=$(git write-tree)
+          NEW=$(git commit-tree "$TREE" -m "$MSG")
+          echo "new root commit $NEW  ($MSG)"
+          git push -f origin "$NEW:refs/heads/${GITHUB_REF#refs/heads/}" && echo "✓ 已推送"
+          exit 0
